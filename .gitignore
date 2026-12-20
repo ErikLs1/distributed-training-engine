@@ -1,0 +1,81 @@
+# ---- Secrets: never commit ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets.*
+.netrc
+.pypirc
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.so
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test, lint and type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# ---- Training output (large, can be regenerated) ----
+# Leading slash = only the top-level folder, so engine/data.py etc. stay tracked
+/data/
+/checkpoints/
+/runs/
+/logs/
+/wandb/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.log
+
+# Raw benchmark output. Final CSVs and plots in results/ ARE committed,
+# because the report depends on them.
+/results/raw/
+
+# Profiler traces
+*.pt.trace.json
+*.prof
+*.nsys-rep
+
+# Slurm job output
+slurm-*.out
+slurm-*.err
+
+# ---- Editors and tools ----
+.idea/
+*.iml
+.vscode/
+*.swp
+.claude/settings.local.json
+CLAUDE.local.md
+graphify-out/
+
+# ---- Operating system ----
+.DS_Store
+._*
+Thumbs.db
