@@ -1,0 +1,14 @@
+data:
+  path: data/tinyshakespeare.txt
+model:
+  context_length: 64
+  num_layers: 2
+  embedding_dim: 64
+  num_heads: 2
+training:
+  batch_size: 32
+  max_steps: 2000
+  learning_rate: 0.001
+  device: cpu
+  seed: 0
+  checkpoint_path: checkpoints/debug.pt
