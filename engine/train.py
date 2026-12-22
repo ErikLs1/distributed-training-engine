@@ -1,9 +1,13 @@
 """
-Train the model on one device, with all settings from a config file.
+Train the model, with all settings from a config file.
 
-Run:  uv run python -m engine.train --config configs/debug.yaml
+One worker:
+      uv run python -m engine.train --config configs/debug.yaml
       uv run python -m engine.train --config configs/debug.yaml --device mps --max-steps 5000
       uv run python -m engine.train --config configs/debug.yaml --resume
+Two workers, data parallel:
+      uv run torchrun --standalone --nproc_per_node=2 -m engine.train \
+          --config configs/debug.yaml --strategy data_parallel
 """
 
 import argparse
@@ -12,15 +16,19 @@ import torch
 
 from engine.data import TextDataset
 from engine.model import Transformer
+from engine.parallel import STRATEGIES, DistributedEnvironment
 from engine.run_config import RunConfig
 from engine.training import Checkpoint, Trainer
 
 
 def parse_arguments():
-    parser = argparse.ArgumentParser(description="Train the model on one device.")
+    parser = argparse.ArgumentParser(description="Train the model.")
     parser.add_argument("--config", required=True, help="path to a YAML file in configs/")
     parser.add_argument("--device", help="replaces training.device from the config")
     parser.add_argument("--max-steps", type=int, help="replaces training.max_steps")
+    parser.add_argument("--checkpoint-path", help="replaces training.checkpoint_path")
+    parser.add_argument("--strategy", default="single", choices=sorted(STRATEGIES),
+                        help="how the work is shared between workers")
     parser.add_argument("--resume", action="store_true",
                         help="continue from the saved checkpoint instead of starting again")
     return parser.parse_args()
@@ -33,22 +41,40 @@ def main():
         config.training.device = arguments.device
     if arguments.max_steps is not None:
         config.training.max_steps = arguments.max_steps
-    print(f"config: {arguments.config}\n{config.describe()}\n")
+    if arguments.checkpoint_path is not None:
+        config.training.checkpoint_path = arguments.checkpoint_path
+
+    environment = DistributedEnvironment(config.training.device)
+    environment.start()
+    strategy = STRATEGIES[arguments.strategy](environment)
+    if environment.is_main:
+        print(f"config: {arguments.config}\n{config.describe()}")
+        print(f"strategy: {arguments.strategy} | workers: {environment.world_size}\n")
 
     dataset = TextDataset.from_file(config.data_path)
 
     torch.manual_seed(config.training.seed)       # same starting weights every run
     model = Transformer(config.model_config(dataset.tokenizer.vocab_size))
-    weights = sum(p.numel() for p in model.parameters())
-    print(f"model: {weights:,} weights | device: {config.training.device}")
+    if environment.is_main:
+        weights = sum(p.numel() for p in model.parameters())
+        print(f"model: {weights:,} weights | device: {environment.device}")
 
-    trainer = Trainer(model, dataset, config.training)
+    trainer = Trainer(model, dataset, config.training, strategy)
     checkpoint = load_checkpoint(config.training.checkpoint_path, trainer, arguments.resume)
+    # Wait until every worker has checked the checkpoint file, before
+    # worker 0 starts writing to it
+    environment.wait_for_all()
     trainer.train(checkpoint)
 
-    # Let the trained model write something, starting from a line break
-    start = torch.tensor([dataset.tokenizer.encode("\n")], device=trainer.device)
-    generator = torch.Generator(device=trainer.device).manual_seed(config.training.seed)
+    if environment.is_main:
+        print_sample(model, dataset, trainer.device, config.training.seed)
+    environment.stop()
+
+
+def print_sample(model, dataset, device, seed):
+    """Let the trained model write something, starting from a line break."""
+    start = torch.tensor([dataset.tokenizer.encode("\n")], device=device)
+    generator = torch.Generator(device=device).manual_seed(seed)
     text = model.generate(start, max_new_characters=300, generator=generator)
     print("\n--- sample ---")
     print(dataset.tokenizer.decode(text[0].tolist()))
@@ -65,8 +91,9 @@ def load_checkpoint(path, trainer, resume):
     if resume:
         if not checkpoint.exists():
             raise SystemExit(f"nothing to resume: {path} does not exist")
-        checkpoint.load(trainer)
-        print(f"resumed from {path} at step {trainer.step}")
+        checkpoint.load(trainer)            # every worker loads the same file
+        if trainer.environment.is_main:
+            print(f"resumed from {path} at step {trainer.step}")
     elif checkpoint.exists():
         # Never overwrite a saved run by accident
         raise SystemExit(f"{path} already exists. Add --resume to continue it, "

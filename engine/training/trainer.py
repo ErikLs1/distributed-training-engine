@@ -2,21 +2,33 @@ import time
 
 import torch
 
+from engine.parallel import DistributedEnvironment, SingleDevice
+
 
 class Trainer:
     """
-    Trains a model on a dataset, on one device.
+    Trains a model on a dataset.
 
     One training step is the same loop as in the experiments:
-        get a batch -> forward (guess + loss) -> backward (gradients) -> update
+        get a batch -> forward (guess + loss) -> backward (gradients)
+        -> synchronize gradients (the strategy) -> update
+
+    The strategy decides how the work is shared between workers. Without
+    one, a single worker does everything.
     """
 
-    def __init__(self, model, dataset, config):
+    def __init__(self, model, dataset, config, strategy=None):
         self.config = config
-        self.device = torch.device(config.device)
-        self.model = model.to(self.device)
+        self.strategy = strategy or SingleDevice(DistributedEnvironment(config.device))
+        self.environment = self.strategy.environment
+        self.device = self.environment.device
         self.dataset = dataset
         self.context_length = model.config.context_length
+
+        if config.batch_size % self.environment.world_size != 0:
+            raise ValueError(f"batch_size {config.batch_size} must divide evenly "
+                             f"between {self.environment.world_size} workers")
+        self.model = self.strategy.prepare(model.to(self.device))
 
         # AdamW: the standard update rule for Transformers
         self.optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
@@ -32,16 +44,28 @@ class Trainer:
     def train_step(self):
         """One update of the weights. Returns the loss before the update."""
         self.model.train()                   # dropout on (if it's used)
+        # Every worker draws the same full batch, then keeps only its share.
+        # Together the workers cover exactly the batch one worker would use,
+        # so a parallel run can be compared with a single-device run.
         inputs, targets = self.dataset.get_batch(
             "train", self.config.batch_size, self.context_length,
             self.train_generator, self.device,
         )
+        inputs, targets = self._my_share(inputs), self._my_share(targets)
+
         _, loss = self.model(inputs, targets)    # forward: guess and measure the error
         self.optimizer.zero_grad()               # clear the previous step's gradients
         loss.backward()                          # backward: compute new gradients
+        self.strategy.synchronize_gradients(self.model)   # combine with the other workers
         self.optimizer.step()                    # update the weights
         self.step += 1
         return loss.item()
+
+    def _my_share(self, batch):
+        """This worker's rows of a full batch: worker 0 gets the first part, and so on."""
+        share = len(batch) // self.environment.world_size
+        start = self.environment.rank * share
+        return batch[start:start + share]
 
     @torch.no_grad()
     def evaluate(self):
@@ -82,11 +106,14 @@ class Trainer:
                 losses = self.evaluate()
                 self.last_evaluated_step = self.step
                 speed = steps_timed * characters_per_step / training_seconds if steps_timed else 0
-                print(f"step {self.step:5d} | train loss {losses['train']:.3f} | "
-                      f"val loss {losses['val']:.3f} | {speed:,.0f} characters/s")
                 history.append({"step": self.step, **losses})
-                if checkpoint is not None:
-                    checkpoint.save(self)
+                # Only worker 0 prints and saves, so the workers never write
+                # the same file at the same time
+                if self.environment.is_main:
+                    print(f"step {self.step:5d} | train loss {losses['train']:.3f} | "
+                          f"val loss {losses['val']:.3f} | {speed:,.0f} characters/s")
+                    if checkpoint is not None:
+                        checkpoint.save(self)
 
             if self.step >= self.config.max_steps:
                 return history
