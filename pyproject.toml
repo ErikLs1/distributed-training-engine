@@ -1,0 +1,8 @@
+[project]
+name = "distributed-training-engine"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "torch>=2.16.0",
+]
