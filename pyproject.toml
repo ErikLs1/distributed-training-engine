@@ -6,3 +6,12 @@ dependencies = [
     "numpy>=2.5.5",
     "torch>=2.16.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
