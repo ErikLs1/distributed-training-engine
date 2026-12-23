@@ -3,18 +3,19 @@ Data parallelism must train the same model as one worker does.
 
 The test starts 2 real worker processes, like torchrun would, trains them
 for 20 steps, then compares their weights with a single-device run on the
-same batches.
+same batches. It runs once for each data-parallel strategy.
 """
 
 import os
 import socket
 
+import pytest
 import torch
 import torch.multiprocessing
 
 from engine.data import TextDataset
 from engine.model import ModelConfig, Transformer
-from engine.parallel import DistributedEnvironment, ManualDataParallel
+from engine.parallel import STRATEGIES, DistributedEnvironment
 from engine.training import Trainer, TrainingConfig
 
 TEXT = "the quick brown fox jumps over the lazy dog. " * 50
@@ -31,13 +32,13 @@ def make_trainer(strategy=None):
     return Trainer(model, dataset, config, strategy)
 
 
-def run_worker(rank, port, results_folder):
+def run_worker(rank, strategy_name, port, results_folder):
     """What each worker process does. rank is 0 or 1."""
     os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(WORKERS),
                       MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     environment = DistributedEnvironment("cpu")
     environment.start()
-    trainer = make_trainer(ManualDataParallel(environment))
+    trainer = make_trainer(STRATEGIES[strategy_name](environment))
     trainer.train()
     torch.save(trainer.model.state_dict(), os.path.join(results_folder, f"worker_{rank}.pt"))
     environment.stop()
@@ -49,8 +50,10 @@ def free_port():
         return s.getsockname()[1]
 
 
-def test_two_workers_train_the_same_model_as_one(tmp_path):
-    torch.multiprocessing.spawn(run_worker, args=(free_port(), str(tmp_path)), nprocs=WORKERS)
+@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp"])
+def test_two_workers_train_the_same_model_as_one(strategy_name, tmp_path):
+    torch.multiprocessing.spawn(run_worker, args=(strategy_name, free_port(), str(tmp_path)),
+                                nprocs=WORKERS)
     worker_0 = torch.load(tmp_path / "worker_0.pt")
     worker_1 = torch.load(tmp_path / "worker_1.pt")
 

@@ -3,6 +3,7 @@ import time
 import torch
 
 from engine.parallel import DistributedEnvironment, SingleDevice
+from engine.training.step_timer import StepTimer
 
 
 class Trainer:
@@ -28,7 +29,8 @@ class Trainer:
         if config.batch_size % self.environment.world_size != 0:
             raise ValueError(f"batch_size {config.batch_size} must divide evenly "
                              f"between {self.environment.world_size} workers")
-        self.model = self.strategy.prepare(model.to(self.device))
+        self.model = model.to(self.device)
+        self.training_model = self.strategy.prepare(self.model)
 
         # AdamW: the standard update rule for Transformers
         self.optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
@@ -40,10 +42,11 @@ class Trainer:
 
         self.step = 0                     # how many updates have been made so far
         self.last_evaluated_step = None   # so a resumed run doesn't check the same step twice
+        self.timer = StepTimer(self.device)
 
     def train_step(self):
         """One update of the weights. Returns the loss before the update."""
-        self.model.train()                   # dropout on (if it's used)
+        self.training_model.train()          # dropout on (if it's used)
         # Every worker draws the same full batch, then keeps only its share.
         # Together the workers cover exactly the batch one worker would use,
         # so a parallel run can be compared with a single-device run.
@@ -53,11 +56,15 @@ class Trainer:
         )
         inputs, targets = self._my_share(inputs), self._my_share(targets)
 
-        _, loss = self.model(inputs, targets)    # forward: guess and measure the error
-        self.optimizer.zero_grad()               # clear the previous step's gradients
-        loss.backward()                          # backward: compute new gradients
-        self.strategy.synchronize_gradients(self.model)   # combine with the other workers
-        self.optimizer.step()                    # update the weights
+        with self.timer.phase("forward"):        # guess and measure the error
+            _, loss = self.training_model(inputs, targets)
+        with self.timer.phase("backward"):       # compute new gradients (DDP also averages here)
+            self.optimizer.zero_grad()           # clear the previous step's gradients
+            loss.backward()
+        with self.timer.phase("synchronize"):    # combine with the other workers
+            self.strategy.synchronize_gradients(self.model)
+        with self.timer.phase("update"):         # change the weights
+            self.optimizer.step()
         self.step += 1
         return loss.item()
 
@@ -116,6 +123,8 @@ class Trainer:
                         checkpoint.save(self)
 
             if self.step >= self.config.max_steps:
+                if self.environment.is_main and self.timer.seconds:
+                    print(self.timer.describe())
                 return history
 
             start = time.perf_counter()

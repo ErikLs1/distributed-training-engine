@@ -52,3 +52,37 @@ engine, so its correctness has to be shown first.
   84k). Threads in one process share memory; separate processes must send
   every gradient to each other after every step (112k numbers, one message
   per weight tensor).
+
+## Manual data parallelism vs PyTorch DDP
+
+**Question:** Does PyTorch's DDP train the same model as manual data
+parallelism, and is it faster? Where does each spend its time?
+
+**Why it matters:** The previous experiment showed that synchronizing
+gradients made 2 workers slower than 1. DDP is what real projects use; if it
+is faster, the reason shows which communication costs matter.
+
+**Results**
+| Run | Final val loss | Speed (chars/s) | forward | backward | synchronize | update | total |
+|---|---|---|---|---|---|---|---|
+| 1 worker (4 threads) | 1.897 | 152k–156k | 3.6 ms | 8.2 ms | – | 1.1 ms | 12.9 ms |
+| 2 workers, manual | 1.897 | 83k–84k | 3.6 ms | 10.9 ms | 8.9 ms | 0.9 ms | 24.2 ms |
+| 2 workers, DDP | 1.897 | 121k–124k | 3.6 ms | 11.8 ms | 0 (in backward) | 0.9 ms | 16.3 ms |
+
+**Observations**
+- Losses and sample text identical for all three strategies.
+- DDP 1.47x faster than the manual version.
+- Manual: 8.9 ms of each 24.2 ms step is spent synchronizing (37 messages,
+  one per weight tensor). DDP: synchronizing happens inside backward and adds
+  only about 1 ms, so communication costs about 9x less.
+- Even with communication removed, each worker's compute (15.4 ms with 1
+  thread on half the batch) is slower than one worker's (12.9 ms with 4
+  threads on the full batch). On this Mac the bottleneck is now compute, not
+  communication.
+- Timer check: 2048 characters / 12.9 ms ≈ 159k chars/s, matching the
+  printed speed.
+
+**Conclusion:** DDP trains the same model and has much cheaper
+communication than the manual version. Data parallelism still doesn't pay
+off on one Mac CPU, because 2 single-thread processes compute more slowly
+than one 4-thread process. A real speedup needs separate devices (GPUs).
