@@ -246,3 +246,94 @@ sending many messages outweighs the smaller bubble. On a GPU the same
 trade-off should be stronger, since a GPU needs big pieces to keep its
 thousands of cores busy.
 
+
+
+## Pipeline schedules: GPipe vs 1F1B
+
+**Question:** Does the 1F1B schedule train the same model as GPipe, at the
+same speed, while holding fewer micro-batches in memory?
+
+**Why it matters:** A micro-batch's activations (what its forward computed)
+stay in memory until its backward has run. GPipe runs all forwards first,
+so it holds every micro-batch at once. On a GPU, activations are often what
+fills the memory, so the schedule decides how big a model or batch fits.
+1F1B is the schedule large training runs use (Megatron-LM, DeepSpeed).
+
+**How 1F1B works:** The same stages and micro-batches as GPipe, in a
+different order: each worker starts a micro-batch's backward as soon as it
+can, which frees that micro-batch's activations.
+
+```
+GPipe:  worker 0: F1 F2 F3 F4          B1 B2 B3 B4    holds up to 4
+        worker 1:    F1 F2 F3 F4 B1 B2 B3 B4          holds up to 4
+
+1F1B:   worker 0: F1 F2    B1 F3 B2 F4 B3    B4       holds up to 2
+        worker 1:    F1 B1 F2 B2 F3 B3 F4 B4          holds up to 1
+```
+
+Each worker has 3 phases: warm-up (worker s runs stages − 1 − s forwards
+first; the last stage runs none), steady (one forward, then one backward)
+and cool-down (the backwards that are left). The sends don't wait for
+delivery (`dist.isend`): with blocking sends, worker 0 sending micro-batch
+2's vectors and worker 1 sending micro-batch 1's gradient at the same time
+wait for each other forever (a deadlock; tried, it froze at step 0).
+Code: `engine/parallel/pipeline_1f1b.py`. The engine counts the most
+micro-batches each worker held at once.
+
+**Results**
+
+Val loss at step 2000: 1.897 in all 12 runs.
+
+| m | Schedule | Held at once (worker 0 / 1) | Rows of activations held (worker 0) | Speed run 1 / run 2 (chars/s) | Average |
+|---|---|---|---|---|---|
+| 4 | GPipe | 4 / 4 | 32 (the whole batch) | 91.8k / 95.6k | 93.7k |
+| 4 | 1F1B | 2 / 1 | 16 | 101.5k / 102.4k | 102.0k |
+| 8 | GPipe | 8 / 8 | 32 | 91.5k / 92.6k | 92.1k |
+| 8 | 1F1B | 2 / 1 | 8 | 91.3k / 98.2k | 94.8k |
+| 16 | GPipe | 16 / 16 | 32 | 75.2k / 74.0k | 74.6k |
+| 16 | 1F1B | 2 / 1 | 4 | 79.7k / 80.3k | 80.0k |
+
+Rows held = micro-batches held × rows per micro-batch (32 / m).
+
+Worker 0, time per step (ms), run 1 / run 2:
+| m | Schedule | compute (forward + backward) | communicate | total | bubble = communicate / total |
+|---|---|---|---|---|---|
+| 4 | GPipe | 15.4 / 15.0 | 5.77 / 5.38 | 21.75 / 20.88 | 27% / 26% |
+| 4 | 1F1B | 14.5 / 14.4 | 4.63 / 4.54 | 19.65 / 19.48 | 24% / 23% |
+| 8 | GPipe | 16.8 / 16.6 | 4.51 / 4.44 | 21.78 / 21.54 | 21% / 21% |
+| 8 | 1F1B | 17.3 / 16.3 | 3.96 / 3.50 | 21.80 / 20.28 | 18% / 17% |
+| 16 | GPipe | 20.7 / 20.9 | 5.25 / 5.46 | 26.50 / 26.93 | 20% / 20% |
+| 16 | 1F1B | 20.7 / 20.4 | 3.75 / 3.87 | 24.95 / 24.80 | 15% / 16% |
+
+Worker 1's bubble is 1–3 points lower than worker 0's in every run.
+
+**Observations**
+- Same model: val loss 1.897 and identical sample text in all 12 runs. The
+  order of forwards and backwards does not change the gradients.
+- Memory, as predicted: GPipe holds all m micro-batches (4, 8, 16), so it
+  always holds the activations of the whole batch (32 rows), whatever m
+  is. 1F1B holds at most 2 on worker 0 and 1 on worker 1 for every m, so
+  its memory falls as m grows: half the batch at m = 4, 1/8 at m = 16.
+- So with GPipe, more micro-batches shrink the bubble but never the memory;
+  with 1F1B they shrink both. That is why 1F1B can use many micro-batches.
+- The compute time is the same for both schedules at the same m (e.g.
+  20.7 ms at m = 16): the schedule only changes the order, not the work.
+- 1F1B was a little faster in every pair (3–9% on average), not "the same"
+  as the theory says. The difference is all in "communicate", which is
+  lower for 1F1B in all 6 pairs (by 0.5–1.6 ms). A likely reason: 1F1B's
+  sends don't wait for delivery, so a worker starts computing while its
+  message is still travelling; GPipe's sends wait. Not tested yet (it would
+  need GPipe with non-blocking sends).
+- The speed difference is close to the run-to-run variation (GPipe at
+  m = 4 measured 92k–98k across this and the previous experiment), so it is
+  a small effect. The memory result does not vary at all.
+- m = 4 is still the fastest for both schedules, as in the GPipe
+  experiment.
+
+**Conclusion:** 1F1B trains exactly the same model as GPipe at the same or
+slightly better speed, and its memory for activations does not grow with
+the number of micro-batches: each worker holds at most (number of stages)
+micro-batches, against all m for GPipe. With 16 micro-batches, worker 0
+holds activations for 4 rows instead of 32, 8 times less. On this tiny CPU
+model memory doesn't limit anything, but on a GPU it decides how big a
+model, batch or context fits.

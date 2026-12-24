@@ -5,7 +5,7 @@ One worker:
       uv run python -m engine.train --config configs/debug.yaml
       uv run python -m engine.train --config configs/debug.yaml --device mps --max-steps 5000
       uv run python -m engine.train --config configs/debug.yaml --resume
-Two workers (--strategy data_parallel, ddp, model_parallel or pipeline):
+Two workers (--strategy data_parallel, ddp, model_parallel, pipeline or pipeline_1f1b):
       uv run torchrun --standalone --nproc_per_node=2 -m engine.train \
           --config configs/debug.yaml --strategy data_parallel
       uv run torchrun --standalone --nproc_per_node=2 -m engine.train \
@@ -33,7 +33,7 @@ def parse_arguments():
     parser.add_argument("--strategy", default="single", choices=sorted(STRATEGIES),
                         help="how the work is shared between workers")
     parser.add_argument("--micro-batches", type=int, default=4,
-                        help="pipeline only: how many pieces each batch is cut into")
+                        help="pipeline strategies only: how many pieces each batch is cut into")
     parser.add_argument("--resume", action="store_true",
                         help="continue from the saved checkpoint instead of starting again")
     return parser.parse_args()
@@ -51,13 +51,14 @@ def main():
 
     environment = DistributedEnvironment(config.training.device)
     environment.start()
-    if arguments.strategy == "pipeline":
-        strategy = STRATEGIES["pipeline"](environment, arguments.micro_batches)
+    pipeline = arguments.strategy in ("pipeline", "pipeline_1f1b")
+    if pipeline:
+        strategy = STRATEGIES[arguments.strategy](environment, arguments.micro_batches)
     else:
         strategy = STRATEGIES[arguments.strategy](environment)
     if environment.is_main:
         print(f"config: {arguments.config}\n{config.describe()}")
-        micro = f" | micro-batches: {arguments.micro_batches}" if arguments.strategy == "pipeline" else ""
+        micro = f" | micro-batches: {arguments.micro_batches}" if pipeline else ""
         print(f"strategy: {arguments.strategy} | workers: {environment.world_size}{micro}\n")
 
     dataset = TextDataset.from_file(config.data_path)

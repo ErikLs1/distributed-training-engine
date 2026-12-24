@@ -123,13 +123,15 @@ class Trainer:
 
     def _print_times(self):
         """Every worker prints its own times, one after the other."""
+        lines = [self.timer.describe(), self.strategy.describe()]
+        lines = [line for line in lines if line]          # describe() may be empty
         if self.environment.world_size == 1:
-            print(self.timer.describe())
+            print("\n".join(lines))
             return
         for worker in range(self.environment.world_size):
             self.environment.wait_for_all()      # take turns, so lines don't mix
             if self.environment.rank == worker:
-                print(f"worker {worker} {self.timer.describe()}", flush=True)
+                print("\n".join(f"worker {worker} {line}" for line in lines), flush=True)
 
     def state_dict(self):
         """Everything needed to continue training exactly where it stopped."""

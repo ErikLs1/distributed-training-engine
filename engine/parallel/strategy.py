@@ -44,3 +44,7 @@ class Strategy:
 
     def gather_weights(self, model):
         """Every worker already holds the whole model."""
+
+    def describe(self):
+        """Anything else worth printing at the end of training, besides the times."""
+        return ""

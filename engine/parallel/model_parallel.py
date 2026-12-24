@@ -58,7 +58,7 @@ class ModelParallel(Strategy):
             output = stage.forward(x, targets)  # the loss on the last stage, vectors elsewhere
         if not stage.is_last:
             with timer.phase("communicate"):
-                dist.send(output.detach(), dst=self.rank + 1)
+                self._send(output.detach(), destination=self.rank + 1)
         return x, output
 
     def _backward(self, x, output, timer, loss_scale=1.0):
@@ -78,7 +78,7 @@ class ModelParallel(Strategy):
                 output.backward(output_gradient)
         if not stage.is_first:
             with timer.phase("communicate"):
-                dist.send(x.grad, dst=self.rank - 1)
+                self._send(x.grad, destination=self.rank - 1)
 
     def evaluation_loss(self, model, inputs, targets):
         """The same forward pass, then the last stage tells everyone the loss."""
@@ -103,6 +103,10 @@ class ModelParallel(Strategy):
     def _vector_shape(self, inputs):
         """The shape of the vectors passed between stages: (batch, positions, embedding_dim)."""
         return (*inputs.shape, self.embedding_dim)
+
+    def _send(self, tensor, destination):
+        """Send and wait until it has been delivered."""
+        dist.send(tensor, dst=destination)
 
     def _receive(self, shape, source):
         tensor = torch.empty(shape, device=self.environment.device)

@@ -42,6 +42,8 @@ def run_worker(rank, strategy_name, port, results_folder):
     trainer.train()
     trainer.strategy.gather_weights(trainer.model)    # model parallelism: collect all layers
     torch.save(trainer.model.state_dict(), os.path.join(results_folder, f"worker_{rank}.pt"))
+    if hasattr(trainer.strategy, "most_held"):         # pipelines: how many micro-batches were held
+        torch.save(trainer.strategy.most_held, os.path.join(results_folder, f"held_{rank}.pt"))
     environment.stop()
 
 
@@ -51,7 +53,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp", "model_parallel", "pipeline"])
+@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp", "model_parallel", "pipeline", "pipeline_1f1b"])
 def test_two_workers_train_the_same_model_as_one(strategy_name, tmp_path):
     torch.multiprocessing.spawn(run_worker, args=(strategy_name, free_port(), str(tmp_path)),
                                 nprocs=WORKERS)
@@ -81,3 +83,14 @@ def test_two_workers_train_the_same_model_as_one(strategy_name, tmp_path):
     parallel_model.load_state_dict(worker_0)
     inputs = torch.randint(single.dataset.tokenizer.vocab_size, (4, 8))
     assert torch.allclose(parallel_model.eval()(inputs)[0], single.model.eval()(inputs)[0], atol=1e-5)
+
+
+# With 4 micro-batches on 2 stages: GPipe holds all 4 on both workers;
+# 1F1B holds at most 2 on worker 0 (the number of stages) and 1 on the last.
+@pytest.mark.parametrize("strategy_name, expected", [("pipeline", [4, 4]),
+                                                     ("pipeline_1f1b", [2, 1])])
+def test_pipeline_schedules_hold_the_expected_micro_batches(strategy_name, expected, tmp_path):
+    torch.multiprocessing.spawn(run_worker, args=(strategy_name, free_port(), str(tmp_path)),
+                                nprocs=WORKERS)
+    held = [torch.load(tmp_path / f"held_{rank}.pt") for rank in range(WORKERS)]
+    assert held == expected
