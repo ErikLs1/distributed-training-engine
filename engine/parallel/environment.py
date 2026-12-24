@@ -36,6 +36,15 @@ class DistributedEnvironment:
         """Worker 0 is the one that prints and saves files."""
         return self.rank == 0
 
+    def my_rows(self, batch):
+        """This worker's rows of a full batch: worker 0 gets the first part, and so on."""
+        if len(batch) % self.world_size != 0:
+            raise ValueError(f"a batch of {len(batch)} rows can't be split evenly "
+                             f"between {self.world_size} workers")
+        share = len(batch) // self.world_size
+        start = self.rank * share
+        return batch[start:start + share]
+
     def start(self):
         """Connect the workers to each other (only needed under torchrun)."""
         if self.started_by_torchrun and not dist.is_initialized():

@@ -1,7 +1,21 @@
+import inspect
+
 from torch.nn.parallel import DistributedDataParallel
 
+from engine.parallel.strategy import Strategy
 
-class PyTorchDDP:
+# Buffers are saved tensors that are not trained; ours is only the attention's
+# future mask. It never changes, so it only needs copying from worker 0 once at
+# the start, not on every forward pass. PyTorch 2.16 renamed the option that
+# controls this, and GPU services often run an older PyTorch, so use whichever
+# name the installed version has.
+if "forward_sync_buffers" in inspect.signature(DistributedDataParallel.__init__).parameters:
+    NO_BUFFER_SYNC = {"forward_sync_buffers": False}
+else:
+    NO_BUFFER_SYNC = {"broadcast_buffers": False}
+
+
+class PyTorchDDP(Strategy):
     """
     DistributedDataParallel (DDP).
 
@@ -19,7 +33,7 @@ class PyTorchDDP:
     def __init__(self, environment):
         if not environment.started_by_torchrun:
             raise ValueError("ddp needs several workers: start it with torchrun")
-        self.environment = environment
+        super().__init__(environment)
 
     def prepare(self, model):
         """Wrap the model. DDP copies worker 0's weights to everyone here."""
@@ -27,8 +41,12 @@ class PyTorchDDP:
         return DistributedDataParallel(
             model,
             device_ids=[self.environment.local_rank] if on_gpu else None,
-            broadcast_buffers=False,
+            **NO_BUFFER_SYNC,
         )
 
-    def synchronize_gradients(self, model):
-        """Nothing to do: DDP already averaged the gradients during backward."""
+    def batch_share(self, batch):
+        """Each worker trains on its own part of the batch."""
+        return self.environment.my_rows(batch)
+
+    # synchronize_gradients is not replaced: it does nothing, because DDP
+    # already averaged the gradients during backward

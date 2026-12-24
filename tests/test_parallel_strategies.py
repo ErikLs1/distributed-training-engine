@@ -1,9 +1,9 @@
 """
-Data parallelism must train the same model as one worker does.
+Every parallel strategy must train the same model as one worker does.
 
 The test starts 2 real worker processes, like torchrun would, trains them
 for 20 steps, then compares their weights with a single-device run on the
-same batches. It runs once for each data-parallel strategy.
+same batches. It runs once for each strategy.
 """
 
 import os
@@ -40,6 +40,7 @@ def run_worker(rank, strategy_name, port, results_folder):
     environment.start()
     trainer = make_trainer(STRATEGIES[strategy_name](environment))
     trainer.train()
+    trainer.strategy.gather_weights(trainer.model)    # model parallelism: collect all layers
     torch.save(trainer.model.state_dict(), os.path.join(results_folder, f"worker_{rank}.pt"))
     environment.stop()
 
@@ -50,7 +51,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp"])
+@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp", "model_parallel"])
 def test_two_workers_train_the_same_model_as_one(strategy_name, tmp_path):
     torch.multiprocessing.spawn(run_worker, args=(strategy_name, free_port(), str(tmp_path)),
                                 nprocs=WORKERS)

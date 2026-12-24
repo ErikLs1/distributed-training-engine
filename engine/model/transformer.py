@@ -31,20 +31,27 @@ class Transformer(nn.Module):
         Returns (scores, loss). scores is (batch, positions, vocab_size).
         loss is None when no targets are given.
         """
-        positions = torch.arange(ids.shape[1], device=ids.device)
-
-        # Each id becomes a vector: what the character is + where it stands
-        x = self.token_embedding(ids) + self.position_embedding(positions)
-        x = self.dropout(x)
-
+        x = self.embed(ids)
         for block in self.blocks:
             x = block(x)
-
-        scores = self.head(self.final_norm(x))
+        scores = self.output(x)
 
         if targets is None:
             return scores, None
         return scores, self.loss(scores, targets)
+
+    # The three parts of forward, separately, so that model parallelism can
+    # run them on different workers
+
+    def embed(self, ids):
+        """Each id becomes a vector: what the character is + where it stands."""
+        positions = torch.arange(ids.shape[1], device=ids.device)
+        x = self.token_embedding(ids) + self.position_embedding(positions)
+        return self.dropout(x)
+
+    def output(self, x):
+        """The last block's vectors become a score for every possible next character."""
+        return self.head(self.final_norm(x))
 
     def loss(self, scores, targets):
         """Cross-entropy: low when the correct next character got a high score."""

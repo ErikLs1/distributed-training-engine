@@ -5,12 +5,13 @@ One worker:
       uv run python -m engine.train --config configs/debug.yaml
       uv run python -m engine.train --config configs/debug.yaml --device mps --max-steps 5000
       uv run python -m engine.train --config configs/debug.yaml --resume
-Two workers, data parallel:
+Two workers (--strategy data_parallel, ddp or model_parallel):
       uv run torchrun --standalone --nproc_per_node=2 -m engine.train \
           --config configs/debug.yaml --strategy data_parallel
 """
 
 import argparse
+from pathlib import Path
 
 import torch
 
@@ -66,6 +67,7 @@ def main():
     environment.wait_for_all()
     trainer.train(checkpoint)
 
+    strategy.gather_weights(model)     # collect every worker's layers
     if environment.is_main:
         print_sample(model, dataset, trainer.device, config.training.seed)
     environment.stop()
@@ -87,6 +89,11 @@ def load_checkpoint(path, trainer, resume):
             raise SystemExit("--resume needs training.checkpoint_path in the config")
         return None
 
+    if trainer.strategy.every_worker_saves:
+        # Each worker saves its own file: checkpoints/run.pt becomes
+        # checkpoints/run.worker0.pt, checkpoints/run.worker1.pt, ...
+        path = Path(path)
+        path = path.with_name(f"{path.stem}.worker{trainer.environment.rank}{path.suffix}")
     checkpoint = Checkpoint(path)
     if resume:
         if not checkpoint.exists():

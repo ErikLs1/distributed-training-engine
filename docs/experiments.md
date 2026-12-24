@@ -86,3 +86,71 @@ is faster, the reason shows which communication costs matter.
 communication than the manual version. Data parallelism still doesn't pay
 off on one Mac CPU, because 2 single-thread processes compute more slowly
 than one 4-thread process. A real speedup needs separate devices (GPUs).
+
+
+## Model parallelism: layers split across 2 workers
+
+**Question:** Does splitting the layers between 2 workers train the same
+model? How much of each step does each worker spend waiting?
+
+**Why it matters:** Model parallelism is how a model too big for one device
+gets trained. Its cost is idle time, the "bubble", which pipeline
+parallelism (next) tries to shrink. This measures the starting point.
+
+**Commands**
+```
+uv run python -m engine.train --config configs/debug.yaml --checkpoint-path checkpoints/mp_ref.pt
+OMP_NUM_THREADS=1 uv run python -m engine.train --config configs/debug.yaml --checkpoint-path checkpoints/mp_ref1.pt
+uv run torchrun --standalone --nproc_per_node=2 -m engine.train --config configs/debug.yaml --strategy model_parallel --checkpoint-path checkpoints/mp.pt
+# resume check: stop at 500, continue to 1000
+uv run torchrun --standalone --nproc_per_node=2 -m engine.train --config configs/debug.yaml --strategy model_parallel --max-steps 500 --checkpoint-path checkpoints/mp_resume.pt
+uv run torchrun --standalone --nproc_per_node=2 -m engine.train --config configs/debug.yaml --strategy model_parallel --max-steps 1000 --checkpoint-path checkpoints/mp_resume.pt --resume
+```
+
+**Results**
+| Run | Final val loss | Speed (chars/s) |
+|---|---|---|
+| 1 worker, 4 threads | 1.897 | 138k |
+| 1 worker, 1 thread | 1.897 | 65k |
+| 2 workers, model parallel (2 runs) | 1.897 | 69k, 65k |
+
+Time per step in the model-parallel runs (ms):
+| Run | Worker | forward | communicate | backward | update | total | bubble = communicate / total |
+|---|---|---|---|---|---|---|---|
+| 1 | 0 | 2.81 | 14.76 | 10.94 | 0.58 | 29.09 | 51% |
+| 1 | 1 | 3.61 | 14.25 | 10.47 | 0.68 | 29.02 | 49% |
+| 2 | 0 | 3.14 | 15.62 | 11.53 | 0.65 | 30.95 | 50% |
+| 2 | 1 | 3.85 | 15.44 | 10.92 | 0.73 | 30.94 | 50% |
+
+Resume check: after stopping at step 500, steps 750 (2.080 / 2.132) and
+1000 (2.000 / 2.060) match the uninterrupted run.
+
+**Observations**
+- Losses identical to one worker at every check, and the sample text is
+  identical too: the vectors sent forward and the gradients sent back are
+  correct, and gather_weights puts the two halves back together correctly.
+- The two workers take turns. Worker 0 can't start its backward until
+  worker 1 has finished, and worker 1 can't start its forward until worker 0
+  has finished:
+  ```
+  worker 0:  [fwd 2.8]------- waiting 14.8 -----[ backward 10.9 ]
+  worker 1:  -wait-[fwd 3.6][ backward 10.5 ]------ waiting ------
+  ```
+- "communicate" is almost all waiting, not sending: each worker's waiting
+  time is about the other worker's working time (worker 0 waits 14.8 ms,
+  worker 1 works 3.6 + 10.5 = 14.1 ms).
+- Measured bubble 49–51%, matching the formula's 50%.
+- Each worker computes only about half of the step (14.3 ms and 14.8 ms);
+  together about 29 ms, close to the 30.8 ms of one worker with 1 thread.
+  The work is split, but the halves run one after the other, so nothing is
+  gained in speed.
+- Worker 1's forward is slower (3.6 vs 2.8 ms) because it also runs the
+  final norm, the head and the loss. The totals are close, so the two stages
+  are fairly balanced.
+
+**Conclusion:** Splitting the layers between 2 workers trains exactly the
+same model, and resuming works. It is not faster (65–69k chars/s, the same
+as one worker with 1 thread), because each worker is idle half of every
+step, as the bubble formula predicts. Its benefit is memory: each worker
+holds only half the weights, so a model too big for one device can still be
+trained.

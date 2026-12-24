@@ -11,11 +11,12 @@ class Trainer:
     Trains a model on a dataset.
 
     One training step is the same loop as in the experiments:
-        get a batch -> forward (guess + loss) -> backward (gradients)
-        -> synchronize gradients (the strategy) -> update
+        get a batch -> forward (guess + loss) -> backward (gradients) -> update
 
-    The strategy decides how the work is shared between workers. Without
-    one, a single worker does everything.
+    The strategy decides how the work is shared between workers: which rows
+    of the batch each worker gets, and how forward and backward run (data
+    parallelism also combines the gradients, model parallelism passes
+    vectors between workers). Without one, a single worker does everything.
     """
 
     def __init__(self, model, dataset, config, strategy=None):
@@ -26,9 +27,6 @@ class Trainer:
         self.dataset = dataset
         self.context_length = model.config.context_length
 
-        if config.batch_size % self.environment.world_size != 0:
-            raise ValueError(f"batch_size {config.batch_size} must divide evenly "
-                             f"between {self.environment.world_size} workers")
         self.model = model.to(self.device)
         self.training_model = self.strategy.prepare(self.model)
 
@@ -54,25 +52,15 @@ class Trainer:
             "train", self.config.batch_size, self.context_length,
             self.train_generator, self.device,
         )
-        inputs, targets = self._my_share(inputs), self._my_share(targets)
+        inputs, targets = self.strategy.batch_share(inputs), self.strategy.batch_share(targets)
 
-        with self.timer.phase("forward"):        # guess and measure the error
-            _, loss = self.training_model(inputs, targets)
-        with self.timer.phase("backward"):       # compute new gradients (DDP also averages here)
-            self.optimizer.zero_grad()           # clear the previous step's gradients
-            loss.backward()
-        with self.timer.phase("synchronize"):    # combine with the other workers
-            self.strategy.synchronize_gradients(self.model)
+        self.optimizer.zero_grad()               # clear the previous step's gradients
+        loss = self.strategy.forward_backward(self.training_model, inputs, targets, self.timer)
         with self.timer.phase("update"):         # change the weights
             self.optimizer.step()
+        self.timer.step_done()
         self.step += 1
-        return loss.item()
-
-    def _my_share(self, batch):
-        """This worker's rows of a full batch: worker 0 gets the first part, and so on."""
-        share = len(batch) // self.environment.world_size
-        start = self.environment.rank * share
-        return batch[start:start + share]
+        return loss
 
     @torch.no_grad()
     def evaluate(self):
@@ -92,8 +80,7 @@ class Trainer:
                     split, self.config.batch_size, self.context_length,
                     self.eval_generator, self.device,
                 )
-                _, loss = self.model(inputs, targets)
-                total += loss.item()
+                total += self.strategy.evaluation_loss(self.model, inputs, targets)
             losses[split] = total / self.config.eval_batches
         return losses
 
@@ -114,23 +101,35 @@ class Trainer:
                 self.last_evaluated_step = self.step
                 speed = steps_timed * characters_per_step / training_seconds if steps_timed else 0
                 history.append({"step": self.step, **losses})
-                # Only worker 0 prints and saves, so the workers never write
-                # the same file at the same time
                 if self.environment.is_main:
                     print(f"step {self.step:5d} | train loss {losses['train']:.3f} | "
                           f"val loss {losses['val']:.3f} | {speed:,.0f} characters/s")
-                    if checkpoint is not None:
-                        checkpoint.save(self)
+                # When all workers hold the same weights, only worker 0 saves,
+                # so they never write the same file at the same time. When
+                # they hold different weights, each saves its own file.
+                if checkpoint is not None and (self.environment.is_main
+                                               or self.strategy.every_worker_saves):
+                    checkpoint.save(self)
 
             if self.step >= self.config.max_steps:
-                if self.environment.is_main and self.timer.seconds:
-                    print(self.timer.describe())
+                if self.timer.steps:
+                    self._print_times()
                 return history
 
             start = time.perf_counter()
             self.train_step()
             training_seconds += time.perf_counter() - start
             steps_timed += 1
+
+    def _print_times(self):
+        """Every worker prints its own times, one after the other."""
+        if self.environment.world_size == 1:
+            print(self.timer.describe())
+            return
+        for worker in range(self.environment.world_size):
+            self.environment.wait_for_all()      # take turns, so lines don't mix
+            if self.environment.rank == worker:
+                print(f"worker {worker} {self.timer.describe()}", flush=True)
 
     def state_dict(self):
         """Everything needed to continue training exactly where it stopped."""

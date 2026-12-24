@@ -12,7 +12,7 @@ class StepTimer:
     def __init__(self, device):
         self.device = device
         self.seconds = {}     # phase name -> total seconds
-        self.counts = {}      # phase name -> how many times it was measured
+        self.steps = 0        # how many training steps were measured
 
     @contextmanager
     def phase(self, name):
@@ -21,11 +21,14 @@ class StepTimer:
         yield
         self._wait_for_device()
         self.seconds[name] = self.seconds.get(name, 0.0) + time.perf_counter() - start
-        self.counts[name] = self.counts.get(name, 0) + 1
+
+    def step_done(self):
+        """Call once at the end of every step. A phase can run several times in one step."""
+        self.steps += 1
 
     def milliseconds_per_step(self):
         """Average time of each phase, in milliseconds."""
-        return {name: 1000 * self.seconds[name] / self.counts[name] for name in self.seconds}
+        return {name: 1000 * seconds / self.steps for name, seconds in self.seconds.items()}
 
     def describe(self):
         phases = self.milliseconds_per_step()
