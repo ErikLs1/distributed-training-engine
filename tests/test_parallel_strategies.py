@@ -51,7 +51,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp", "model_parallel"])
+@pytest.mark.parametrize("strategy_name", ["data_parallel", "ddp", "model_parallel", "pipeline"])
 def test_two_workers_train_the_same_model_as_one(strategy_name, tmp_path):
     torch.multiprocessing.spawn(run_worker, args=(strategy_name, free_port(), str(tmp_path)),
                                 nprocs=WORKERS)

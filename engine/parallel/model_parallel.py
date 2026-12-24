@@ -37,9 +37,17 @@ class ModelParallel(Strategy):
         return model
 
     def forward_backward(self, training_model, inputs, targets, timer):
-        stage = self.stage
+        x, output = self._forward(inputs, targets, timer)
+        self._backward(x, output, timer)
+        # Only the last stage knows the loss; the others report 0
+        return output.item() if self.stage.is_last else 0.0
 
-        # Forward: get the input, compute, pass the output on
+    def _forward(self, inputs, targets, timer):
+        """
+        Get the input, compute, pass the output on. Returns this stage's
+        input and output, because backward needs both later.
+        """
+        stage = self.stage
         if stage.is_first:
             x = inputs
         else:
@@ -51,12 +59,18 @@ class ModelParallel(Strategy):
         if not stage.is_last:
             with timer.phase("communicate"):
                 dist.send(output.detach(), dst=self.rank + 1)
+        return x, output
 
-        # Backward: the same path in reverse. The last stage starts it from
-        # the loss; the others wait for the gradient of their output.
+    def _backward(self, x, output, timer, loss_scale=1.0):
+        """
+        The same path in reverse. The last stage starts it from the loss
+        (multiplied by loss_scale); the others wait for the gradient of their
+        output. Then the gradient of the input goes back to the previous stage.
+        """
+        stage = self.stage
         if stage.is_last:
             with timer.phase("backward"):
-                output.backward()
+                (output * loss_scale).backward()
         else:
             with timer.phase("communicate"):
                 output_gradient = self._receive(output.shape, source=self.rank + 1)
@@ -65,9 +79,6 @@ class ModelParallel(Strategy):
         if not stage.is_first:
             with timer.phase("communicate"):
                 dist.send(x.grad, dst=self.rank - 1)
-
-        # Only the last stage knows the loss; the others report 0
-        return output.item() if stage.is_last else 0.0
 
     def evaluation_loss(self, model, inputs, targets):
         """The same forward pass, then the last stage tells everyone the loss."""

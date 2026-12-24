@@ -154,3 +154,95 @@ as one worker with 1 thread), because each worker is idle half of every
 step, as the bubble formula predicts. Its benefit is memory: each worker
 holds only half the weights, so a model too big for one device can still be
 trained.
+
+
+## Pipeline parallelism (GPipe): micro-batches on 2 workers
+
+**Question:** If each batch is cut into micro-batches that flow through the
+2 stages one after another, does the bubble shrink as the formula
+predicts, and does training get faster? How many micro-batches is best?
+
+**Why it matters:** The model-parallel experiment showed each worker idle
+half of every step. Pipelining is the standard way to remove that idle time
+while keeping the memory benefit (each worker still holds only its layers).
+It is how very large models are trained across many GPUs.
+
+**How the pipeline works (GPipe schedule):** The layers are split exactly as
+in model parallelism (worker 0: embeddings + block 0, worker 1: block 1 +
+head + loss). The batch of 32 is cut into m micro-batches. Worker 0 sends
+micro-batch 1 and immediately starts micro-batch 2, while worker 1 works on
+micro-batch 1:
+
+```
+model parallel (m = 1):               pipeline (m = 4):
+worker 0: [ F ]           [ B ]       worker 0: F1 F2 F3 F4          B1 B2 B3 B4
+worker 1:      [ F ][ B ]             worker 1:    F1 F2 F3 F4 B1 B2 B3 B4
+```
+
+All forwards first, then all backwards. Each micro-batch's loss is divided
+by m, so the gradients that add up over the micro-batches equal the
+gradient of the whole batch's average loss, and the optimizer steps once
+per batch. The model learns the same thing as with one worker. Code:
+`engine/parallel/pipeline_parallel.py`, which reuses ModelParallel's
+`_forward` and `_backward` for each micro-batch.
+
+
+**Results**
+| Micro-batches | Rows per piece | Final val loss | Speed (chars/s) |
+|---|---|---|---|
+| 1 | 32 | 1.897 | 73k |
+| 2 | 16 | 1.897 | 88k |
+| 4 | 8 | 1.897 | **98k** |
+| 8 | 4 | 1.897 | 91k |
+| 16 | 2 | 1.897 | 76k |
+
+Time per step (ms), worker 0 / worker 1:
+| m | forward | communicate | backward | update | total | compute (fwd + bwd) | bubble measured | bubble formula |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 2.56 / 3.28 | 13.95 / 13.41 | 10.38 / 10.09 | 0.53 / 0.59 | 27.41 / 27.36 | 12.9 / 13.4 | 51% / 49% | 50% |
+| 2 | 2.98 / 3.56 | 8.23 / 7.91 | 11.08 / 10.71 | 0.54 / 0.60 | 22.82 / 22.78 | 14.1 / 14.3 | 36% / 35% | 33% |
+| 4 | 3.34 / 3.85 | 5.18 / 4.78 | 11.33 / 11.13 | 0.51 / 0.55 | 20.35 / 20.31 | 14.7 / 15.0 | 25% / 24% | 20% |
+| 8 | 4.08 / 4.57 | 4.58 / 4.06 | 12.67 / 12.61 | 0.52 / 0.55 | 21.84 / 21.79 | 16.8 / 17.2 | 21% / 19% | 11% |
+| 16 | 5.49 / 5.98 | 5.32 / 4.58 | 15.07 / 15.21 | 0.52 / 0.55 | 26.39 / 26.32 | 20.6 / 21.2 | 20% / 17% | 6% |
+
+Bubble = communicate / total.
+
+| Comparison (best, m = 4) | Speedup |
+|---|---|
+| vs plain model parallel (m = 1, 73k) | 1.34x |
+| vs 1 worker, 1 thread (65k) | 1.51x, scaling efficiency 75% |
+| vs 1 worker, 4 threads (138k) | 0.71x |
+
+**Observations**
+- Val loss 1.897 and identical sample text for every m: cutting the batch
+  into micro-batches does not change what the model learns.
+- m = 1 reproduces the model-parallel result (bubble ≈ 50%, 73k chars/s).
+- The bubble shrinks with m: 51% → 36% → 25%, close to the formula for
+  m = 2 and 4. Beyond m = 8 it stops shrinking (21% → 20%) while the formula
+  says 11% → 6%.
+- The compute time grows with m, although every run does the same work
+  (32 rows): 12.9 ms in one piece, 20.6 ms in 16 pieces. Every operation
+  (matrix multiply, softmax, ...) has a fixed start-up cost whatever its
+  size; with 16 pieces each worker starts 16 times as many operations, each
+  on only 2 rows.
+- Why the bubble stays above the formula for large m: the formula assumes
+  sending is free and both stages take exactly the same time. In reality
+  every message has a fixed cost (m = 16 sends 32 messages per step instead
+  of 2, and communicate rises again from 4.58 to 5.32 ms), and worker 1 is
+  a bit slower than worker 0 (it also runs the head and the loss), so
+  worker 0 waits for it on every piece.
+- Two forces pull in opposite directions: a smaller bubble (more pieces is
+  better) and less efficient computing plus more messages (fewer pieces is
+  better). Here the best balance is m = 4 (98k chars/s, 20.4 ms per step).
+- Best scaling efficiency so far: 75%, against 58% for manual data
+  parallelism on the same 2 workers.
+
+**Conclusion:** Pipelining works: with 4 micro-batches, 2 workers are 1.34x
+faster than plain model parallelism and 1.51x faster than one worker with
+1 thread, and the model is unchanged. But more micro-batches is not always
+better. The bubble shrinks as the formula predicts only while the pieces
+are still big; past 4 pieces, the cost of computing many small pieces and
+sending many messages outweighs the smaller bubble. On a GPU the same
+trade-off should be stronger, since a GPU needs big pieces to keep its
+thousands of cores busy.
+

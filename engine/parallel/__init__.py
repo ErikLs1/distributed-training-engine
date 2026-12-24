@@ -1,6 +1,7 @@
 from engine.parallel.environment import DistributedEnvironment
 from engine.parallel.manual_data_parallel import ManualDataParallel
 from engine.parallel.model_parallel import ModelParallel
+from engine.parallel.pipeline_parallel import PipelineParallel
 from engine.parallel.pytorch_ddp import PyTorchDDP
 from engine.parallel.single_device import SingleDevice
 from engine.parallel.strategy import Strategy
@@ -11,4 +12,5 @@ STRATEGIES = {
     "data_parallel": ManualDataParallel,
     "ddp": PyTorchDDP,
     "model_parallel": ModelParallel,
+    "pipeline": PipelineParallel,
 }
